@@ -2,11 +2,16 @@ const { app, BrowserWindow, Menu, ipcMain, dialog } = require('electron')
 const fsp  = require('fs').promises
 const path = require('path')
 const os   = require('os')
+const url  = require('url')
+
+// ⚠️ Wyłącz GPU PRZED whenReady (fix czarnych stron u części sterowników)
+app.disableHardwareAcceleration()
 
 const createWindow = () => {
 	const win = new BrowserWindow({
 		width: 800,
 		height: 600,
+		backgroundColor: '#ffffff',
 		webPreferences: {
 			preload: require('path').join(__dirname, 'preload.js'),
 			contextIsolation: true,
@@ -48,53 +53,146 @@ ipcMain.handle('dialog:pick-folders', async (e) => {
 	})
 })
 
+function fileUrl(p) {
+	return url.pathToFileURL(path.resolve(p)).toString()
+}
+function isPdf(p)   { return /\.pdf$/i.test(p || '') }
+function isImage(p) { return /\.(png|jpe?g)$/i.test(p || '') }
+
+// Prosty wrapper: wczytaj treść do okna i wydrukuj
+async function printOne({ path: filePath, mode }, { deviceName }) {
+	return new Promise(async (resolve, reject) => {
+		const win = new BrowserWindow({
+			show: false,
+			backgroundColor: '#ffffff',
+			webPreferences: { offscreen: false }
+		})
+
+		let target
+		let isPdfJob = false
+
+		if (isPdf(filePath)) {
+			// Użyj viewer'a PDF Chrome'a, ale daj mu czas na wyrenderowanie
+			target = fileUrl(filePath)
+			isPdfJob = true
+		} else if (isImage(filePath)) {
+			// 1 strona A4, białe tło, dopasowanie (żeby nie „rozlewało” na kilka stron)
+			const html = `
+				<!doctype html><meta charset="utf-8">
+				<style>
+					html, body { margin:0; padding:0; background:#fff; }
+					@page { size: A4; margin: 0; }
+					* { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+					#page { width:210mm; height:297mm; display:grid; place-items:center; }
+					img { max-width:100%; max-height:100%; object-fit:contain; page-break-inside:avoid; }
+					@media print { body { background:#fff !important; } }
+				</style>
+				<div id="page">
+					<img src="${fileUrl(filePath)}" alt="">
+				</div>
+			`
+			const tempPath = path.join(app.getPath('temp'), 'print-image.html')
+			await fsp.writeFile(tempPath, html, 'utf8')
+			target = fileUrl(tempPath)
+		} else {
+			win.destroy()
+			return reject(new Error('Nieobsługiwany format: ' + filePath))
+		}
+
+		// czekaj, aż zawartość naprawdę się załaduje
+		let printed = false
+		function doPrint() {
+			if (printed) return
+			printed = true
+			const duplexMode = (mode === 'duplex') ? 'longEdge' : 'simplex'
+			// UWAGA: dla PDF ustaw printBackground:true — blanki często brały się z false
+			win.webContents.print({
+				silent: true,
+				printBackground: true,
+				deviceName: deviceName || undefined,
+				duplexMode, // 'simplex' | 'shortEdge' | 'longEdge'
+				// możesz dodać: pageSize: 'A4', margins: { marginType: 0 }
+			}, (success, failureReason) => {
+				win.destroy()
+				if (!success) reject(new Error(failureReason || 'druk odrzucony'))
+				else resolve(true)
+			})
+		}
+
+		// PDF viewer bywa „leniwy”: dajemy 2 sygnały + zapasowy timeout
+		win.webContents.once('did-finish-load', async () => {
+			try {
+				// chwila na załadowanie pluginu/viewer'a
+				await new Promise(r => setTimeout(r, isPdfJob ? 800 : 200))
+				doPrint()
+			} catch (e) {
+				win.destroy()
+				reject(e)
+			}
+		})
+
+		win.webContents.once('did-stop-loading', () => {
+			// gdyby did-finish-load nie wystarczył (czasem przy PDF), strzel ponownie
+			setTimeout(doPrint, isPdfJob ? 1200 : 300)
+		})
+
+		win.webContents.once('did-fail-load', (_e, code, desc) => {
+			win.destroy()
+			reject(new Error(`Load failed ${code}: ${desc}`))
+		})
+
+		win.loadURL(target)
+	})
+}
+
+ipcMain.handle('print:files', async (_e, jobs, opts) => {
+	const out = { ok: 0, total: Array.isArray(jobs) ? jobs.length : 0, errors: [] }
+	if (!Array.isArray(jobs) || !jobs.length) return out
+
+	for (const job of jobs) {
+		try {
+			await printOne(job, { deviceName: opts?.deviceName || '' })
+			out.ok++
+		} catch (e) {
+			out.errors.push(`${job.path}: ${e.message || e}`)
+		}
+	}
+	return out
+})
+
 /* ------------------------ helpers ------------------------ */
 const isWin = os.platform() === 'win32'
 const normExt = (s) => String(s ?? '').trim().replace(/^\./,'').toLowerCase()
 
-
-
-
 function normalizeCopySuffix(base) {
-	// usuń popularne sufiksy: " (1)", " (2)", " - Copy", " - Kopia", " - copy (3)" itp.
-	let b = base.replace(/\s*\(\d+\)\s*$/i, '')            // "Nazwa (2)" -> "Nazwa"
-	b = b.replace(/\s*-\s*(copy|kopia)\s*\(\d+\)\s*$/i, '') // " - Copy (3)"
-	b = b.replace(/\s*-\s*(copy|kopia)\s*$/i, '')           // " - Copy"
+	let b = base.replace(/\s*\(\d+\)\s*$/i, '')
+	b = b.replace(/\s*-\s*(copy|kopia)\s*\(\d+\)\s*$/i, '')
+	b = b.replace(/\s*-\s*(copy|kopia)\s*$/i, '')
 	return b.trim()
 }
-
 function dedupeKeyByName(filePath, scope='dir') {
 	const dir = path.dirname(filePath)
 	const name = path.basename(filePath)
 	const ext  = normExt(path.extname(name))
 	const base = name.slice(0, name.length - (ext ? ext.length + 1 : 0))
 	const normBase = normalizeCopySuffix(base).toLowerCase()
-	// Klucz uwzględnia rozszerzenie (PDF vs JPG to różne pliki)
 	const key = `${normBase}.${ext || ''}`.toLowerCase()
 	return scope === 'global' ? key : dir + '::' + key
 }
-
 function getDedupBaseName(fileName) {
-	// Usuwa numerację typu " (1)" lub "(12)" tuż przed rozszerzeniem
-	return fileName
-		.replace(/\s*\(\d+\)(?=\.[^.]+$)/, '') // usuń np. " (1)" przed ".pdf"
-		.trim()
-		.toLowerCase()
+	return fileName.replace(/\s*\(\d+\)(?=\.[^.]+$)/, '').trim().toLowerCase()
 }
-
 function fixRoot(p) {
 	if (typeof p !== 'string') return p
 	let s = p.trim().replace(/^"(.*)"$/,'$1')
 	s = path.normalize(s)
-	if (isWin && /^[A-Za-z]:$/.test(s)) s += '\\' // "D:" -> "D:\"
+	if (isWin && /^[A-Za-z]:$/.test(s)) s += '\\'
 	return s
 }
-
 async function safeReaddir(dir, opts, debug) {
 	try { return await fsp.readdir(dir, opts) }
 	catch (e) { if (debug) console.warn('readdir fail:', dir, e.code); return [] }
 }
-
 async function safeStat(p, followSymlinks, debug) {
 	try {
 		const lst = await fsp.lstat(p)
@@ -114,7 +212,6 @@ async function safeStat(p, followSymlinks, debug) {
 		return null
 	}
 }
-
 function sortNodes(a, b) {
 	if (a.type !== b.type) return a.type === 'dir' ? -1 : 1
 	return a.name.localeCompare(b.name)
@@ -124,7 +221,7 @@ function sortNodes(a, b) {
 ipcMain.handle('fs:scan', async (_e, opts) => {
 	const {
 		roots = [],
-		exts = ['pdf'],               // np. ['pdf','png','jpg']
+		exts = ['pdf'],
 		maxDepth = Infinity,
 		excludeDirs = ['.git','node_modules','.idea','.vscode'],
 		debug = false,
@@ -139,15 +236,11 @@ ipcMain.handle('fs:scan', async (_e, opts) => {
 		const entries = await safeReaddir(dir, { withFileTypes: true }, debug)
 		for (const ent of entries) {
 			const full = path.join(dir, ent.name)
-
-			// katalog
 			if (ent.isDirectory()) {
 				if (excludeSet.has(ent.name.toLowerCase())) continue
 				if (depth < maxDepth) await walk(full, depth + 1)
 				continue
 			}
-
-			// linki
 			if (ent.isSymbolicLink?.()) {
 				const st = await safeStat(full, followSymlinks, debug)
 				if (!st) continue
@@ -164,8 +257,6 @@ ipcMain.handle('fs:scan', async (_e, opts) => {
 				}
 				continue
 			}
-
-			// zwykły plik
 			if (ent.isFile?.()) {
 				if (extsSet.size === 0) { out.push(full); continue }
 				const ext = normExt(path.extname(ent.name))
@@ -196,7 +287,7 @@ ipcMain.handle('fs:tree', async (_e, opts) => {
 		excludeDirs = ['.git','node_modules','.idea','.vscode'],
 		debug = false,
 		followSymlinks = false,
-		includeStats = true,          // jeśli false: mniej IO (bez size/mtime)
+		includeStats = true,
 	} = opts || {}
 
 	const extsSet = new Set(exts.map(normExt).filter(Boolean))
@@ -214,13 +305,11 @@ ipcMain.handle('fs:tree', async (_e, opts) => {
 				const entries = await safeReaddir(absPath, { withFileTypes: true }, debug)
 				for (const ent of entries) {
 					const full = path.join(absPath, ent.name)
-
 					if (ent.isDirectory()) {
 						const child = await buildNode(full, depth + 1)
 						if (child) node.children.push(child)
 						continue
 					}
-
 					if (ent.isSymbolicLink?.()) {
 						const st2 = await safeStat(full, followSymlinks, debug)
 						if (!st2) continue
@@ -242,7 +331,6 @@ ipcMain.handle('fs:tree', async (_e, opts) => {
 						}
 						continue
 					}
-
 					if (ent.isFile?.()) {
 						const ext = normExt(path.extname(ent.name))
 						if (extsSet.size === 0 || extsSet.has(ext)) {
@@ -290,7 +378,6 @@ ipcMain.handle('fs:tree', async (_e, opts) => {
 	return forest
 })
 
-
 /* ------------------------ fs:list (leniwe rozwijanie katalogu) ------------------------ */
 ipcMain.handle('fs:list', async (_e, opts) => {
 	const {
@@ -300,8 +387,8 @@ ipcMain.handle('fs:list', async (_e, opts) => {
 		debug = false,
 		followSymlinks = false,
 		includeStats = false,
-		dedupeBy = null,          // ⬅️ NOWE: 'name' | null
-		dedupeScope = 'dir'       // ⬅️ NOWE: 'dir' | 'global'
+		dedupeBy = null,
+		dedupeScope = 'dir'
 	} = opts || {}
 
 	if (!dir) return []
@@ -332,9 +419,8 @@ ipcMain.handle('fs:list', async (_e, opts) => {
 				const ext = normExt(path.extname(ent.name))
 				if (extsSet.size === 0 || extsSet.has(ext)) {
 					const baseName = getDedupBaseName(ent.name)
-					if (seen.has(baseName)) continue
+					if (dedupeBy && seen.has(baseName)) continue
 					seen.add(baseName)
-
 					const info = includeStats ? await safeStat(full, false, debug) : null
 					out.push({
 						name: ent.name,
@@ -354,7 +440,6 @@ ipcMain.handle('fs:list', async (_e, opts) => {
 				const baseName = getDedupBaseName(ent.name)
 				if (dedupeBy && seen.has(baseName)) continue
 				seen.add(baseName)
-
 				const info = includeStats ? await safeStat(full, false, debug) : null
 				out.push({
 					name: ent.name, path: full, type: 'file',
