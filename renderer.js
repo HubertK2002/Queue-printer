@@ -13,6 +13,7 @@ window.addEventListener('DOMContentLoaded', () => {
 		roots: [],                 // aktualnie wybrane katalogi-korzenie (bez persystencji)
 		openDirs: new Set(),       // zestaw ścieżek katalogów z atrybutem open
 		selectedFiles: new Set(),  // zestaw ścieżek zaznaczonych plików
+		printModes: {},
 	}
 	const LS_KEY = 'printapp.treeState.v1'
 
@@ -25,6 +26,49 @@ window.addEventListener('DOMContentLoaded', () => {
 			state.selectedFiles = new Set(obj.selectedFiles || [])
 		} catch {}
 	}
+
+	(function ensureModeToolbar() {
+	const bar = document.createElement('div')
+	bar.id = 'modeBar'
+	bar.style.display = 'flex'
+	bar.style.gap = '0.5rem'
+	bar.style.alignItems = 'center'
+	bar.style.margin = '0.5rem 0'
+	bar.innerHTML = `
+		<label for="modeRe">Regex (po nazwie pliku):</label>
+		<input id="modeRe" type="text" placeholder="np. (dziennik|raport).*\\.pdf$" style="flex:1">
+		<button type="button" id="btnSetDuplex">Ustaw DWUSTRONNIE</button>
+		<button type="button" id="btnSetSimplex">Ustaw JEDNOSTRONNIE</button>
+	`
+	container.parentElement?.insertBefore(bar, container)
+
+	function compileRE() {
+		const v = document.getElementById('modeRe').value.trim()
+		if (!v) return null
+		try { return new RegExp(v, 'i') } catch { return null }
+	}
+
+	function applyModeByRegex(mode) {
+		const re = compileRE()
+		if (!re) { alert('Błędny lub pusty regex'); return }
+		const items = container.querySelectorAll('li[data-type="file"]')
+		let hits = 0
+		items.forEach(li => {
+			const p = li.dataset.path || ''
+			const name = p.split(/[\\/]/).pop() || ''
+			if (re.test(name)) {
+				setMode(p, mode)
+				paintMode(li, getMode(p))
+				hits++
+			}
+		})
+		if (!hits) alert('Brak dopasowań')
+	}
+
+	document.getElementById('btnSetDuplex').addEventListener('click', () => applyModeByRegex('duplex'))
+	document.getElementById('btnSetSimplex').addEventListener('click', () => applyModeByRegex('simplex'))
+})()
+
 	function savePersisted() {
 		const data = {
 			openDirs: [...state.openDirs],
@@ -45,6 +89,18 @@ window.addEventListener('DOMContentLoaded', () => {
 		includeStats: false,
 		...(dedupeCk?.checked ? { dedupeBy: 'name', dedupeScope: 'dir' } : {}),
 	})
+
+function getMode(p) {
+	return state.printModes[p] === 'duplex' ? 'duplex' : 'simplex'
+}
+function setMode(p, mode) {
+	if (mode === 'simplex') {
+		delete state.printModes[p] // brak wpisu = simplex
+	} else {
+		state.printModes[p] = 'duplex'
+	}
+	saveSoon()
+}
 
 	// policz głębokość ścieżki (dla sortowania rodzic->dziecko)
 function pathDepth(p) {
@@ -119,6 +175,17 @@ async function rebuildTree() {
 	/* ===== rekurencyjne drzewo z checkboxami i dedupe ===== */
 	const dirCtrl = new WeakMap()
 
+function paintMode(li, mode) {
+	li.dataset.mode = mode
+	if (mode === 'duplex') {
+		li.style.background = 'rgba(0, 128, 255, 0.10)'
+		li.title = 'Druk: DWUSTRONNIE'
+	} else {
+		li.style.background = ''
+		li.title = 'Druk: jednostronnie'
+	}
+}
+
 	function renderDirLazy(node) {
 		const details = document.createElement('details')
 		details.dataset.path = node.path
@@ -188,6 +255,16 @@ async function rebuildTree() {
 					const label = document.createElement('label')
 					label.textContent = `📄 ${c.name}`
 					label.addEventListener('click', (ev) => ev.stopPropagation())
+
+					paintMode(li, getMode(c.path))
+
+					// szybkie przełączanie: Alt+klik na etykietę
+					label.addEventListener('click', (ev) => {
+						if (!ev.altKey) return
+						const newMode = getMode(c.path) === 'duplex' ? 'simplex' : 'duplex'
+						setMode(c.path, newMode)
+						paintMode(li, newMode)
+					})
 
 					li.appendChild(ck)
 					li.appendChild(label)
