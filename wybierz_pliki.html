@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <meta charset="UTF-8" />
+    <!-- https://developer.mozilla.org/en-US/docs/Web/HTTP/CSP -->
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'"
+    />
+    <meta
+      http-equiv="X-Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'"
+    />
+    <title>Drukowanie dokumentów</title>
+  </head>
+  <body>
+    <h1>Wybierz pliki</h1>
+	<button id="choose">Wybierz foldery i zeskanuj PDF/JPG</button>
+	<label style="margin-left:12px">
+		<input type="checkbox" id="dedupeName" />
+		Ładuj bez duplikatów (po nazwie)
+	</label>
+	<pre id="out"></pre>
+	<script src="renderer.js"></script>
+  </body>
+  
+</html>
