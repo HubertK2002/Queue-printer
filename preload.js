@@ -1,7 +1,9 @@
 const { contextBridge, ipcRenderer } = require('electron')
 
 contextBridge.exposeInMainWorld('pick', {
-	folders: () => ipcRenderer.invoke('dialog:pick-folders')
+	folders: () => ipcRenderer.invoke('dialog:pick-folders'),
+	any:     () => ipcRenderer.invoke('dialog:pick-any'), // folder lub ZIP (ZIP→temp→extract .)
+	zip:     () => ipcRenderer.invoke('dialog:pick-zip'),
 })
 
 contextBridge.exposeInMainWorld('fsapi', {
